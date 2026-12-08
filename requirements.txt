@@ -1,0 +1,11 @@
+streamlit
+pandas
+numpy
+requests
+plotly
+scipy
+xlsxwriter
+openpyxl
+gspread
+google-auth
+google-api-python-client
