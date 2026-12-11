@@ -5426,6 +5426,7 @@ elif st.session_state['modo_operacion'] == 'lote':
                         if _al_dict_key not in st.session_state:
                             st.session_state[_al_dict_key] = {}
                         if site_nombre not in st.session_state[_al_dict_key]:
+                            if 'stellar_sess_tmp' not in locals(): stellar_sess_tmp = crear_sesion_stellar()
                             _now_chk = datetime.now(timezone.utc)
                             _ps_chk = hynet_id_api.strip() if hynet_id_api.strip().startswith("hyb_") else f"hyb_{hynet_id_api.strip()}"
                             _es_off_chk = (_resolver_clave_sitio_hn(site_nombre) in SITIOS_OFFGRID_HN) if es_hn_lote else _es_sitio_full_solar(site_nombre)
