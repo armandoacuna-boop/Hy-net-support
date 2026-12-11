@@ -3,8 +3,10 @@ google-auth
 gspread
 gspread-dataframe
 numpy
+openpyxl
 pandas
 plotly
 requests
 statsmodels
 streamlit
+xlsxwriter
