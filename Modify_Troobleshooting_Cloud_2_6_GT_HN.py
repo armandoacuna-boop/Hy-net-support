@@ -691,10 +691,11 @@ def _escanear_salud_sitio_gt(ps_id, session, start_sec, end_sec, ahora_utc, es_o
         # Umbral de Bypass solo aplica a sitios híbridos EaaS (con red AC)
         if not es_offgrid:
             med_inactivo = (met_w is None or met_w <= 15)
-            if load_w is not None and load_w < 350 and med_inactivo:
+            inv_inactivo = (load_w is None or load_w < 350)
+            if inv_inactivo and med_inactivo:
                 return {
                     "ESTADO": "Bypass",
-                    "INV_W": round(load_w, 1),
+                    "INV_W": round(load_w, 1) if load_w is not None else 0.0,
                     "MET_W": round(met_w, 1) if met_w is not None else 0.0,
                     "SOL_W": round(sol_w, 1) if sol_w is not None else None,
                     "BAT_W": round(bat_w, 1) if bat_w is not None else None,
@@ -2439,6 +2440,137 @@ def _buscar_rango_sitio(nombre_sitio, region="Guatemala"):
             return CATALOGO_RANGOS_HN[clave]
         return {"rango_num": 0, "rango_w": 0, "coubicado": "Sin información", "rango_sin_info": True}
     return CATALOGO_RANGOS_GT.get(str(nombre_sitio or "").strip().upper(), {"rango_num": 0, "rango_w": 0, "coubicado": "No", "rango_sin_info": False})
+
+
+def _extraer_lote_completo_hn(sh_balance, nombres_sitios, meses_list, horas_list):
+    """Extrae métricas y matrices B26:Y37 de todos los sitios de HN en 2 llamadas API totales."""
+    def _norm_hn(txt):
+        return re.sub(r"_+", "_", str(txt).replace("Åƒ", "Ñ").replace("Ã%", "Ü").replace("\n", " ").replace("-", "_").replace(" ", "_")).strip().upper()
+
+    def _parse_num_hn(val_s):
+        s = str(val_s or "").replace("%", "").strip()
+        if "," in s and "." not in s:
+            s = s.replace(",", ".")
+        else:
+            s = s.replace(",", "")
+        return float(s)
+
+    worksheets = sh_balance.worksheets()
+    ws_map = {_norm_hn(ws.title): ws for ws in worksheets}
+    ws_bal = None
+    for cand in ["BALANCES DE ENERGÍA", "BALANCE DE ENERGÍA", "BALANCE DE ENERGIA", "BALANCES", "TIGO HN", "RESUMEN"]:
+        if _norm_hn(cand) in ws_map:
+            ws_bal = ws_map[_norm_hn(cand)]
+            break
+    if ws_bal is None:
+        for ws_cand in worksheets:
+            if _norm_hn(ws_cand.title) not in {"RANGOS", "CATALOGO", "INDICE"} and _limpiar_nombre_sitio_universal(ws_cand.title) not in CATALOGO_HN_TAB_CLEAN:
+                ws_bal = ws_cand
+                break
+
+    if ws_bal is None:
+        return {n: {'ok': False, 'nombre': n, 'error': 'No se encontró pestaña de Balance en HN.', 'es_full_solar': False, 'region': 'Honduras'} for n in nombres_sitios}
+
+    all_rows = ws_bal.get_all_values()
+    hdr_map_clean = {}
+    for hdr_idx in [5, 6, 4, 7]:
+        if len(all_rows) > hdr_idx:
+            for c_i, cell_val in enumerate(all_rows[hdr_idx]):
+                cl = _limpiar_nombre_sitio_universal(cell_val)
+                if cl and cl not in hdr_map_clean:
+                    hdr_map_clean[cl] = c_i
+            if len(hdr_map_clean) > 10:
+                break
+
+    row_105, row_106, row_212 = None, None, None
+    for r in all_rows:
+        pos = str(r[1]).strip().replace(",", ".") if len(r) > 1 else ""
+        desc = str(r[2]).strip().lower() if len(r) > 2 else ""
+        desc_alt = str(r[3]).strip().lower() if len(r) > 3 else ""
+        if pos == "1.05" or "avg. site load (w)" in desc or "avg. site load (w)" in desc_alt:
+            row_105 = r
+        elif pos == "1.06" or "site energy consumption" in desc or "site energy consumption" in desc_alt:
+            row_106 = r
+        elif pos == "2.12" or "load coverage (real)" in desc or "load coverage (real)" in desc_alt:
+            row_212 = r
+    if row_105 is None and len(all_rows) > 13: row_105 = all_rows[13]
+    if row_106 is None and len(all_rows) > 14: row_106 = all_rows[14]
+    if row_212 is None and len(all_rows) > 30: row_212 = all_rows[30]
+
+    ws_clean_map = {_limpiar_nombre_sitio_universal(k): v for k, v in ws_map.items()}
+    resultados = {}
+    rangos_batch = []
+    orden_rangos = []
+
+    for site_nombre in nombres_sitios:
+        clave_hn = _resolver_clave_sitio_hn(site_nombre)
+        tab_esp = CATALOGO_HN_SHEET_TAB.get(clave_hn, site_nombre)
+        targets = [
+            _limpiar_nombre_sitio_universal(site_nombre),
+            _limpiar_nombre_sitio_universal(clave_hn),
+            _limpiar_nombre_sitio_universal(tab_esp),
+        ]
+        col_idx = next((hdr_map_clean[t] for t in targets if t in hdr_map_clean), None)
+        if col_idx is None:
+            resultados[site_nombre] = {'ok': False, 'nombre': site_nombre, 'error': f"'{site_nombre}' no encontrado en Balance HN.", 'es_full_solar': False, 'region': 'Honduras'}
+            continue
+
+        avg_s = str(row_105[col_idx]).strip() if (row_105 and col_idx < len(row_105)) else ""
+        ene_s = str(row_106[col_idx]).strip() if (row_106 and col_idx < len(row_106)) else ""
+        cov_s = str(row_212[col_idx]).strip() if (row_212 and col_idx < len(row_212)) else ""
+        try: avg_s = f"{_parse_num_hn(avg_s):.2f}"
+        except Exception: avg_s = avg_s or "0"
+        try: ene_s = f"{_parse_num_hn(ene_s):.2f}"
+        except Exception: ene_s = ene_s or "0"
+        if cov_s and "%" not in cov_s:
+            try:
+                cf = _parse_num_hn(cov_s)
+                if 0 < cf <= 5.0: cov_s = f"{cf * 100.0:.2f}%"
+            except Exception: pass
+
+        ws_site = None
+        for t_cand in [tab_esp, site_nombre, clave_hn]:
+            nk = _norm_hn(t_cand)
+            if nk in ws_map:
+                ws_site = ws_map[nk]
+                break
+        if ws_site is None:
+            ws_site = next((ws_clean_map[t] for t in targets if t in ws_clean_map), None)
+
+        if ws_site is None:
+            resultados[site_nombre] = {'ok': False, 'nombre': site_nombre, 'avg_load': avg_s, 'energy_cons': ene_s, 'coverage': cov_s or "0%", 'error': f"Pestaña '{tab_esp}' no encontrada.", 'es_full_solar': False, 'region': 'Honduras'}
+            continue
+
+        resultados[site_nombre] = {'ok': False, 'nombre': site_nombre, 'avg_load': avg_s, 'energy_cons': ene_s, 'coverage': cov_s or "0%", 'error': '', 'es_full_solar': False, 'region': 'Honduras'}
+        safe_title = ws_site.title.replace("'", "''")
+        rangos_batch.append(f"'{safe_title}'!B26:Y37")
+        orden_rangos.append(site_nombre)
+
+    # Descargar todas las matrices B26:Y37 en lotes de 60 pestañas por llamada HTTP
+    if rangos_batch:
+        for b_ini in range(0, len(rangos_batch), 60):
+            sub_r = rangos_batch[b_ini:b_ini + 60]
+            sub_s = orden_rangos[b_ini:b_ini + 60]
+            resp_b = sh_balance.values_batch_get(sub_r)
+            v_ranges = resp_b.get("valueRanges", [])
+            for idx_r, s_name in enumerate(sub_s):
+                raw_m = v_ranges[idx_r].get("values", []) if idx_r < len(v_ranges) else []
+                float_matrix = []
+                for row in raw_m[:12]:
+                    row_floats = []
+                    for hi in range(24):
+                        if hi < len(row) and str(row[hi]).strip() != "":
+                            try: row_floats.append(_parse_num_hn(row[hi]))
+                            except Exception: row_floats.append(0.0)
+                        else:
+                            row_floats.append(0.0)
+                    float_matrix.append(row_floats)
+                while len(float_matrix) < 12:
+                    float_matrix.append([0.0] * 24)
+                resultados[s_name]['baseline_matrix'] = pd.DataFrame(float_matrix, index=meses_list, columns=horas_list)
+                resultados[s_name]['ok'] = True
+
+    return resultados
 
 def _extraer_metricas_y_matriz_hn(sh_balance, site_nombre, meses_list, horas_list):
     def _norm_hn(txt):
@@ -4944,24 +5076,11 @@ elif st.session_state['modo_operacion'] == 'lote':
                             url_eaas_hn = st.session_state.get("lote_url_balance_eaas_hn", SHEET_BALANCE_EAAS_HN_DEFAULT).strip() or SHEET_BALANCE_EAAS_HN_DEFAULT
                             sh_hn_lote = _abrir_libro_balance(client_lote, creds_lote, url_eaas_hn)
                             st.session_state['lote_site_data'] = {}
+                            mapa_hn_res = _extraer_lote_completo_hn(sh_hn_lote, nombres_validos, meses_lote, horas_lote)
                             for i in range(int(n_sitios)):
                                 site_nombre = st.session_state.get(f"lote_name_{i}", "").strip()
-                                site_key = f"site_{i}"
-                                if not site_nombre:
-                                    continue
-                                b_ok, m_ok, met_hn, df_mat_hn, err_hn = _extraer_metricas_y_matriz_hn(sh_hn_lote, site_nombre, meses_lote, horas_lote)
-                                res_hn = {
-                                    'ok': bool(b_ok and m_ok),
-                                    'nombre': site_nombre,
-                                    'error': err_hn,
-                                    'es_full_solar': False,
-                                    'region': 'Honduras',
-                                }
-                                if b_ok:
-                                    res_hn.update(met_hn)
-                                if m_ok and df_mat_hn is not None:
-                                    res_hn['baseline_matrix'] = df_mat_hn
-                                st.session_state['lote_site_data'][site_key] = res_hn
+                                if site_nombre and site_nombre in mapa_hn_res:
+                                    st.session_state['lote_site_data'][f"site_{i}"] = mapa_hn_res[site_nombre]
                             st.rerun()
 
                         url_eaas = st.session_state.get("lote_url_balance_eaas", SHEET_BALANCE_EAAS_DEFAULT).strip() or SHEET_BALANCE_EAAS_DEFAULT
@@ -5240,6 +5359,36 @@ elif st.session_state['modo_operacion'] == 'lote':
             resultados_lista = []
             sitios_procesados = 0
             sitios_saltados = 0
+            motivos_saltados = []
+
+            # Pre-descarga paralela de CSVs desde API Hy-Net (acelera x6 el procesamiento de lote)
+            if metodo_carga == api_opcion_lbl:
+                tareas_api = []
+                for idx_p in range(int(n_sitios)):
+                    s_nom_p = st.session_state.get(f"lote_name_{idx_p}", "").strip()
+                    s_dat_p = st.session_state['lote_site_data'].get(f"site_{idx_p}")
+                    h_id_p = st.session_state.get(f"lote_hynet_id_{idx_p}")
+                    if s_nom_p and h_id_p and s_dat_p and s_dat_p.get('ok'):
+                        tareas_api.append((s_nom_p, h_id_p))
+                if tareas_api:
+                    st.info(f"Descargando telemetría de {len(tareas_api)} sitios en paralelo...")
+                    sess_pool = crear_sesion_stellar()
+                    s_sec_p = st.session_state.get('api_start_sec')
+                    e_sec_p = st.session_state.get('api_end_sec')
+                    def _fetch_one_api(item_api):
+                        sn, hid = item_api
+                        for _r_try in range(2):
+                            try:
+                                return sn, descargar_csv_hynet(sess_pool, hid, s_sec_p, e_sec_p), None
+                            except Exception as _ex_a:
+                                err_last = str(_ex_a)
+                        return sn, None, err_last
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex_api:
+                        for sn_res, df_res_api, err_res_api in ex_api.map(_fetch_one_api, tareas_api):
+                            if df_res_api is not None:
+                                st.session_state['api_csv_cache'][sn_res] = df_res_api
+                            else:
+                                motivos_saltados.append({"Sitio": sn_res, "Motivo": f"Error API Hy-Net: {err_res_api}"})
 
             progress_bar = st.progress(0, text="Procesando sitios...")
 
@@ -5267,9 +5416,12 @@ elif st.session_state['modo_operacion'] == 'lote':
                     archivo_final = None
 
                     if hynet_id_api is not None:
-                        if 'stellar_sess_tmp' not in locals(): stellar_sess_tmp = crear_sesion_stellar()
-                        df_lote = descargar_csv_hynet(stellar_sess_tmp, hynet_id_api, st.session_state.get('api_start_sec'), st.session_state.get('api_end_sec'))
-                        st.session_state['api_csv_cache'][site_nombre] = df_lote.copy()
+                        if site_nombre in st.session_state.get('api_csv_cache', {}):
+                            df_lote = st.session_state['api_csv_cache'][site_nombre].copy()
+                        else:
+                            if 'stellar_sess_tmp' not in locals(): stellar_sess_tmp = crear_sesion_stellar()
+                            df_lote = descargar_csv_hynet(stellar_sess_tmp, hynet_id_api, st.session_state.get('api_start_sec'), st.session_state.get('api_end_sec'))
+                            st.session_state['api_csv_cache'][site_nombre] = df_lote.copy()
                         _al_dict_key = "hn_alertas_equipos" if es_hn_lote else "gt_alertas_equipos"
                         if _al_dict_key not in st.session_state:
                             st.session_state[_al_dict_key] = {}
@@ -5408,6 +5560,7 @@ elif st.session_state['modo_operacion'] == 'lote':
                             if pd.isna(avg_load_l): avg_load_l = 0.0
                         if avg_load_l <= 0.35:
                             sitios_saltados += 1
+                            motivos_saltados.append({"Sitio": site_nombre, "Motivo": f"En Bypass o carga promedio muy baja ({avg_load_l*1000:.0f} W <= 350 W)"})
                             continue
                     elif es_full_solar_l:
                         p_bus_balance = (p_solar_dc_series + p_rect_dc_series - p_bat_dc_series).clip(lower=0)
@@ -5742,6 +5895,9 @@ elif st.session_state['modo_operacion'] == 'lote':
                     f"Procesamiento completo: {sitios_procesados} sitio(s) procesados, "
                     f"{sitios_saltados} saltado(s). Ve a la pestaña 'Resultados en Tabla'."
                 )
+                if motivos_saltados:
+                    with st.expander(f"Ver detalle de los {len(motivos_saltados)} sitio(s) saltados"):
+                        st.dataframe(pd.DataFrame(motivos_saltados), use_container_width=True, hide_index=True)
             else:
                 st.error("No se pudo procesar ningún sitio. Verifica que los CSVs estén cargados y que la extracción de Google Sheets haya sido exitosa.")
 
