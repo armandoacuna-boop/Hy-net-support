@@ -5285,60 +5285,60 @@ elif st.session_state['modo_operacion'] == 'lote':
                                 result['error'] = f"'{site_nombre}' no encontrado en Fila 7 de BALANCES DE ENERGÍA."
                                 balance_ok = False
 
-                            # B. Extraer matriz baseline de hoja individual
-                            matrix_ok = False
+                            # B. Validar pestaña individual y encolar lectura masiva B31:Y42
                             if balance_ok:
-                                try:
-                                    ws_site_lote = ws_map_lote.get(site_norm) or next(
-                            (v for k, v in ws_map_lote.items() if _limpiar_nombre_sitio_universal(k) == _limpiar_nombre_sitio_universal(site_norm)),
-                            None
-                        ) or next(
-                            (v for k, v in ws_map_lote.items() if _limpiar_nombre_sitio_universal(k) == _limpiar_nombre_sitio_universal(site_norm)),
-                            None
-                        )
-                                    if ws_site_lote is None:
-                                        raise gspread.exceptions.WorksheetNotFound(site_nombre)
-                                    raw_matrix = None
-                                    for _att in range(4):
-                                        try:
-                                            raw_matrix = ws_site_lote.get('B31:Y42')
-                                            break
-                                        except Exception:
-                                            if _att == 3:
-                                                raise
-                                            time.sleep(2)
-
-                                    float_matrix = []
-                                    for row in raw_matrix:
-                                        row_floats = []
-                                        for hi in range(24):
-                                            if hi < len(row) and row[hi].strip() != '':
-                                                val_str = row[hi].replace(',', '').strip()
-                                                try:
-                                                    row_floats.append(float(val_str))
-                                                except ValueError:
-                                                    row_floats.append(0.0)
-                                            else:
-                                                row_floats.append(0.0)
-                                        float_matrix.append(row_floats)
-
-                                    while len(float_matrix) < 12:
-                                        float_matrix.append([0.0] * 24)
-
-                                    result['baseline_matrix'] = pd.DataFrame(
-                                        float_matrix, index=meses_lote, columns=horas_lote
-                                    )
-                                    matrix_ok = True
-                                except gspread.exceptions.WorksheetNotFound:
+                                ws_site_lote = ws_map_lote.get(site_norm) or next(
+                                    (v for k, v in ws_map_lote.items() if _limpiar_nombre_sitio_universal(k) == _limpiar_nombre_sitio_universal(site_norm)),
+                                    None
+                                )
+                                if ws_site_lote is None:
                                     result['error'] = f"Pestaña '{site_nombre}' no encontrada para baseline."
-                                except Exception as ex:
-                                    result['error'] = f"Error extrayendo matriz baseline: {ex}"
-
-                            result['ok'] = balance_ok and matrix_ok
-                            if not result['ok'] and not result.get('error'):
-                                result['error'] = "Fallo en extracción (balance u hoja individual)."
-
+                                else:
+                                    result['_ws_title_gt'] = ws_site_lote.title
+                                    result['_sh_gt_ref'] = ctx_activo["sh"]
                             st.session_state['lote_site_data'][site_key] = result
+
+                        # Descarga masiva de matrices B31:Y42 agrupadas por libro (EaaS / Full Solar)
+                        grupos_batch_gt = {}
+                        for sk_gt, res_gt in st.session_state['lote_site_data'].items():
+                            if '_ws_title_gt' in res_gt:
+                                sh_ref = res_gt.pop('_sh_gt_ref')
+                                ws_tit = res_gt.pop('_ws_title_gt')
+                                grupos_batch_gt.setdefault(id(sh_ref), {'sh': sh_ref, 'items': []})['items'].append((sk_gt, ws_tit))
+
+                        for grp in grupos_batch_gt.values():
+                            sh_b_gt = grp['sh']
+                            items_b_gt = grp['items']
+                            if hasattr(sh_b_gt, 'values_batch_get'):
+                                for b_i in range(0, len(items_b_gt), 60):
+                                    chunk_gt = items_b_gt[b_i:b_i + 60]
+                                    rangos_gt = [f"'{wt.replace(chr(39), chr(39)*2)}'!B31:Y42" for _, wt in chunk_gt]
+                                    resp_gt = sh_b_gt.values_batch_get(rangos_gt)
+                                    vr_gt = resp_gt.get("valueRanges", [])
+                                    for idx_g, (sk_g, _) in enumerate(chunk_gt):
+                                        raw_m = vr_gt[idx_g].get("values", []) if idx_g < len(vr_gt) else []
+                                        f_mat = []
+                                        for row in raw_m[:12]:
+                                            r_fl = []
+                                            for hi in range(24):
+                                                if hi < len(row) and str(row[hi]).strip() != '':
+                                                    try: r_fl.append(float(str(row[hi]).replace(',', '').strip()))
+                                                    except ValueError: r_fl.append(0.0)
+                                                else:
+                                                    r_fl.append(0.0)
+                                            f_mat.append(r_fl)
+                                        while len(f_mat) < 12:
+                                            f_mat.append([0.0] * 24)
+                                        st.session_state['lote_site_data'][sk_g]['baseline_matrix'] = pd.DataFrame(f_mat, index=meses_lote, columns=horas_lote)
+                                        st.session_state['lote_site_data'][sk_g]['ok'] = True
+                            else:
+                                for sk_g, wt in items_b_gt:
+                                    raw_m = sh_b_gt.worksheet(wt).get('B31:Y42')
+                                    f_mat = [[float(str(row[hi]).replace(',', '').strip()) if hi < len(row) and str(row[hi]).strip() != '' else 0.0 for hi in range(24)] for row in raw_m[:12]]
+                                    while len(f_mat) < 12:
+                                        f_mat.append([0.0] * 24)
+                                    st.session_state['lote_site_data'][sk_g]['baseline_matrix'] = pd.DataFrame(f_mat, index=meses_lote, columns=horas_lote)
+                                    st.session_state['lote_site_data'][sk_g]['ok'] = True
 
                         st.rerun()
 
@@ -5756,6 +5756,7 @@ elif st.session_state['modo_operacion'] == 'lote':
 
                     if not es_full_solar_l and e_load_meter_l <= 1.0 and e_load_inv_l <= 1.0:
                         sitios_saltados += 1
+                        motivos_saltados.append({"Sitio": site_nombre, "Motivo": f"Energía de carga acumulada nula o en Bypass ({max(e_load_meter_l, e_load_inv_l):.2f} kWh <= 1.0 kWh)"})
                         continue
                     denom_load_l = e_load_meter_l if e_load_meter_l > 0 else (e_load_inv_l if e_load_inv_l > 0 else 0.0)
                     kpi_ahorro_l = (1 - (e_grid_l / denom_load_l)) * 100 if denom_load_l > 0 else 0.0
