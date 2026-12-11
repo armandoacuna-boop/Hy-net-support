@@ -6056,9 +6056,10 @@ elif st.session_state['modo_operacion'] == 'lote':
 
             es_res_hn_tab = (st.session_state.get("lote_resultados_region", "Guatemala") == "Honduras")
             default_res_tab = "Resumen_Cloud_HN" if es_res_hn_tab else ("Resumen_FullSolar_Test" if tiene_fs_lote else "Resumen_Cloud")
+            suf_tab_key = "hn" if es_res_hn_tab else ("gt_fs" if tiene_fs_lote else "gt_eaas")
             col_res_exp1, col_res_exp2, col_res_exp3 = st.columns([2, 1.5, 1.5])
             with col_res_exp1:
-                resumen_tab_name = st.text_input("Pestaña destino para Tabla Resumen:", value=default_res_tab, key=f"resumen_tab_name_{'hn' if es_res_hn_tab else 'gt'}")
+                resumen_tab_name = st.text_input("Pestaña destino para Tabla Resumen:", value=default_res_tab, key=f"resumen_tab_name_{suf_tab_key}")
             with col_res_exp2:
                 st.write("")
                 st.write("")
@@ -6254,7 +6255,7 @@ elif st.session_state['modo_operacion'] == 'lote':
                 lote_sheet_tab = st.text_input(
                     "Nombre de la pestaña (Hoja):",
                     value=default_det_tab,
-                    key=f"lote_sheet_tab_{'hn' if es_res_hn_tab else 'gt'}"
+                    key=f"lote_sheet_tab_{suf_tab_key}"
                 )
             with exp_c3:
                 lote_drive_folder = st.text_input(
